@@ -81,6 +81,9 @@ jobs:
         # Names a pull request's build, which is never pushed
         type=ref,event=pr
     secrets:
+      # Reusable workflow calls cannot have conditional steps. Append Docker Hub
+      # credentials only upstream; forks need only the GHCR credentials. The same
+      # conditional is used for the other images below.
       registry-auths: |
         - registry: ghcr.io
           username: ${{ github.actor }}
