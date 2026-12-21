@@ -85,7 +85,9 @@ jobs:
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io{0}  username: {1}{0}  password: {2}', fromJSON('"\n"'), secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
+        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io
+          username: {0}
+          password: {1}', secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
 
   # Home Assistant image (multi-arch: amd64 + arm64)
   homeassistant:
@@ -119,7 +121,9 @@ jobs:
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io{0}  username: {1}{0}  password: {2}', fromJSON('"\n"'), secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
+        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io
+          username: {0}
+          password: {1}', secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
 
   # HA add-on image (multi-arch: amd64 + arm64)
   # Context is repo root since Dockerfile needs both app/ and spoolmansync-ha-addon/rootfs/
@@ -155,4 +159,6 @@ jobs:
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io{0}  username: {1}{0}  password: {2}', fromJSON('"\n"'), secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
+        ${{ github.repository == 'gibz104/SpoolmanSync' && format('- registry: docker.io
+          username: {0}
+          password: {1}', secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN) || '' }}
