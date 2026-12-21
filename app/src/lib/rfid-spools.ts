@@ -59,12 +59,17 @@ export function findOrCreateRfidSpool(
       normalizeHexColor(typeof reportedColor === 'string' ? reportedColor : undefined);
     const grams = amsRemainingWeightGrams(live);
     const filaments = await client.getFilaments();
-    const filament = filaments.find(f => f.name === name && (f.material || '') === material &&
+    let filament = filaments.find(f => f.name === name && (f.material || '') === material &&
       !f.multi_color_hexes && normalizeHexColor(f.color_hex) === color &&
-      (!f.vendor || /bambu/i.test(f.vendor.name))) ?? await client.createFilament({
-      name, material: material || undefined, color_hex: color || undefined,
-      density: resolveMaterialDensity(material), diameter: 1.75, weight: Math.max(1000, grams ?? 0),
-    });
+      f.vendor && /^bambu(?: lab)?$/i.test(f.vendor.name.trim()));
+    if (!filament) {
+      const vendors = await client.getVendors();
+      const vendor = vendors.find(v => /^bambu(?: lab)?$/i.test(v.name.trim())) ?? await client.createVendor('Bambu Lab');
+      filament = await client.createFilament({
+        name, vendor_id: vendor.id, material: material || undefined, color_hex: color || undefined,
+        density: resolveMaterialDensity(material), diameter: 1.75, weight: Math.max(1000, grams ?? 0),
+      });
+    }
     const initialWeight = Math.max(filament.weight || 1000, grams ?? 0);
     // Older AMS integrations report only a percentage; convert using the nominal spool weight.
     const remain = attrs.remain;
