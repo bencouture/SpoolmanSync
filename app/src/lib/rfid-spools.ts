@@ -28,7 +28,7 @@ function inspectTrayInventory(spools: Spool[], serial: string, trayIds: string[]
   return { existing, assigned, manuallyAssigned: assigned.some(s => !normalizeTag(s.extra?.tag)) };
 }
 
-// ponytail: serialize the inventory check and creation in this process so duplicate
+// Serialize the inventory check and creation in this process so duplicate
 // webhooks cannot create two spools for the same RFID serial.
 const creationChain = processGlobal('webhook:auto-create-spools', () => ({ tail: Promise.resolve() as Promise<unknown> }));
 
@@ -54,7 +54,8 @@ export function findOrCreateRfidSpool(
     // A manually assigned spool may simply have never had its serial learned.
     if (manuallyAssigned) return null;
 
-    const name = (typeof attrs.tray_info_idx === 'string' && filamentName(attrs.tray_info_idx) || attrs.name.trim()).slice(0, 64);
+    const catalogName = typeof attrs.tray_info_idx === 'string' ? filamentName(attrs.tray_info_idx) : undefined;
+    const name = (catalogName || attrs.name.trim()).slice(0, 64);
     const material = typeof attrs.type === 'string' ? attrs.type.trim().slice(0, 64) : '';
     const color = normalizeHexColor(typeof attrs.color === 'string' ? attrs.color : undefined) ||
       normalizeHexColor(typeof reportedColor === 'string' ? reportedColor : undefined);
