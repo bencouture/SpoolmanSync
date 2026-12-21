@@ -856,6 +856,10 @@ export class SpoolmanClient {
     return this.fetch('/vendor');
   }
 
+  async createVendor(name: string): Promise<Vendor> {
+    return this.fetch('/vendor', { method: 'POST', body: JSON.stringify({ name }) });
+  }
+
   /**
    * Get all filaments
    */
@@ -863,7 +867,7 @@ export class SpoolmanClient {
     return this.fetch('/filament');
   }
 
-  async createFilament(data: { name: string; material?: string; color_hex?: string; density: number; diameter: number; weight: number }): Promise<Filament> {
+  async createFilament(data: { name: string; vendor_id: number; material?: string; color_hex?: string; density: number; diameter: number; weight: number }): Promise<Filament> {
     return this.fetch('/filament', { method: 'POST', body: JSON.stringify(data) });
   }
 

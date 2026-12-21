@@ -108,6 +108,7 @@ function installSpoolman(
   const spools = structuredClone(initialSpools);
   const patches: RecordedPatch[] = [];
   const filaments = initialSpools.map(s => structuredClone(s.filament));
+  const vendors = initialSpools.flatMap(s => s.filament.vendor ? [structuredClone(s.filament.vendor)] : []);
   const creations: Record<string, unknown>[] = [];
   const fields: Array<{ key: string; name: string; field_type: string }> = [
     { key: 'active_tray', name: 'Active Tray', field_type: 'text' },
@@ -166,11 +167,21 @@ function installSpoolman(
       return json(structuredClone(spool));
     }
 
+    if (url.endsWith('/vendor')) {
+      if (method === 'POST') {
+        const body = JSON.parse(String(opts.body));
+        const vendor = { id: 100 + vendors.length, registered: '', ...body };
+        vendors.push(vendor);
+        return json(vendor);
+      }
+      return json(vendors);
+    }
+
     if (url.endsWith('/filament')) {
       if (method === 'POST') {
         const body = JSON.parse(String(opts.body));
         if (fail('filament')) return new Response('Unavailable', { status: 503 });
-        const filament = { ...makeSpool(99).filament, vendor: null, color_hex: null, ...body, id: 200 + filaments.length };
+        const filament = { ...makeSpool(99).filament, color_hex: null, ...body, vendor: vendors.find(v => v.id === body.vendor_id) ?? null, id: 200 + filaments.length };
         filaments.push(filament);
         if (fail('filament_response')) throw new TypeError('fetch failed');
         return json(filament);
@@ -543,7 +554,7 @@ describe('automatic RFID spool creation', () => {
     expect(creations).toHaveLength(1);
     expect(filaments).toHaveLength(1);
     expect(spools[0]).toMatchObject({ remaining_weight: 325,
-      filament: { name: 'Bambu PLA Basic', material: 'PLA', color_hex: '112233' },
+      filament: { name: 'Bambu PLA Basic', material: 'PLA', color_hex: '112233', vendor: { name: 'Bambu Lab' } },
       extra: { tag: JSON.stringify(SERIAL), active_tray: JSON.stringify(TRAY_UNIQUE) },
     });
     spools[0].remaining_weight = 300;
