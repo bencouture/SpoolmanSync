@@ -69,6 +69,7 @@ export async function GET() {
       const qrBaseUrlSetting = await prisma.settings.findUnique({ where: { key: 'qr_base_url' } });
       const showLocationSetting = await prisma.settings.findUnique({ where: { key: 'show_spool_location' } });
       const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
+      const autoCreateSpoolsSetting = await prisma.settings.findUnique({ where: { key: 'auto_create_rfid_spools' } });
       const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
       const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
       const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
@@ -96,6 +97,7 @@ export async function GET() {
         qrBaseUrl: qrBaseUrlSetting?.value || '',
         showSpoolLocation: showLocationSetting?.value === 'true',
         neverAutoClearTray: neverAutoClearSetting?.value === 'true',
+        autoCreateRfidSpools: autoCreateSpoolsSetting?.value === 'true',
         ignoreColorMismatch: ignoreColorSetting?.value === 'true',
         suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
         neverAutoLearnSerial: neverAutoLearnSetting?.value === 'true',
@@ -292,6 +294,7 @@ export async function GET() {
     const qrBaseUrlSetting = await prisma.settings.findUnique({ where: { key: 'qr_base_url' } });
     const showLocationSetting = await prisma.settings.findUnique({ where: { key: 'show_spool_location' } });
     const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
+    const autoCreateSpoolsSetting = await prisma.settings.findUnique({ where: { key: 'auto_create_rfid_spools' } });
     const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
     const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
     const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
@@ -315,6 +318,7 @@ export async function GET() {
       qrBaseUrl: qrBaseUrlSetting?.value || '',
       showSpoolLocation: showLocationSetting?.value === 'true',
       neverAutoClearTray: neverAutoClearSetting?.value === 'true',
+      autoCreateRfidSpools: autoCreateSpoolsSetting?.value === 'true',
       ignoreColorMismatch: ignoreColorSetting?.value === 'true',
       suggestSpoolsForSerial: suggestSpoolsSetting?.value === 'true',
       neverAutoLearnSerial: neverAutoLearnSetting?.value === 'true',
@@ -489,6 +493,16 @@ export async function POST(request: NextRequest) {
       // recognize and migrate them instead of stranding them.
       await rememberGranularity(granularity);
       return NextResponse.json({ success: true, granularity });
+    }
+
+    if (type === 'auto_create_rfid_spools') {
+      const enabled = body.enabled === true;
+      await prisma.settings.upsert({
+        where: { key: 'auto_create_rfid_spools' },
+        create: { key: 'auto_create_rfid_spools', value: String(enabled) },
+        update: { value: String(enabled) },
+      });
+      return NextResponse.json({ success: true });
     }
 
     if (type === 'never_auto_clear_tray') {

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
-import { SpoolmanClient, parseExtraValue } from '@/lib/api/spoolman';
-import { HomeAssistantClient } from '@/lib/api/homeassistant';
+import { SpoolmanClient, normalizeTag, parseExtraValue } from '@/lib/api/spoolman';
+import { HomeAssistantClient, amsRemainingWeightGrams, type HAState } from '@/lib/api/homeassistant';
 import { spoolEvents, SPOOL_UPDATED, SpoolUpdateEvent } from '@/lib/events';
 import { createActivityLog } from '@/lib/activity-log';
 import {
@@ -15,12 +15,13 @@ import {
   tokensMatch,
   WEBHOOK_TOKEN_HEADER,
 } from '@/lib/webhook-secret';
-import { isValidTrayUuid, classifyTrayState, isActivePrintState, isPhantomSerialReport } from '@/lib/webhook-helpers';
+import { isValidTrayUuid, classifyTrayState, isActivePrintState, isPhantomSerialReport, resolveMaterialDensity } from '@/lib/webhook-helpers';
 import { processGlobal } from '@/lib/process-global';
 import { trayCarriesSpoolSerial } from '@/lib/creality';
 import { applyLocationSync } from '@/lib/spool-location';
 import { findVirtualDryerForKey, getVirtualPrinters } from '@/lib/virtual-printers';
 import { parseJsonObject } from '@/lib/url-safety';
+import { normalizeHexColor } from '@/lib/tray-mismatch';
 
 /**
  * Webhook endpoint for Home Assistant automations
@@ -46,6 +47,61 @@ async function clearRotatedFlagBestEffort(): Promise<void> {
   } catch (err) {
     console.warn('Could not clear webhook_token_rotated flag:', err);
   }
+}
+
+// ponytail: serialize the inventory check and creation in this process so duplicate
+// webhooks cannot create two spools for the same RFID serial.
+const creationChain = processGlobal('webhook:auto-create-spools', () => ({ tail: Promise.resolve() as Promise<unknown> }));
+
+function findOrCreateRfidSpool(
+  client: SpoolmanClient, trayUuid: string, trayIds: string[], reportedColor: unknown,
+  getLive: () => Promise<HAState | null>,
+) {
+  const next = creationChain.tail.then(async () => {
+    const serial = normalizeTag(trayUuid);
+    if (!isValidTrayUuid(serial) || serial === 'unavailable') return null;
+
+    const live = await getLive();
+    if (!live || live.state === 'unavailable' || live.state === 'unknown') return null;
+    const attrs = live.attributes;
+    if (attrs.empty === true || attrs.unknown === true || typeof attrs.tray_uuid !== 'string' ||
+        normalizeTag(attrs.tray_uuid) !== serial || typeof attrs.name !== 'string' ||
+        classifyTrayState(attrs.name.trim()) !== 'present') return null;
+
+    // Include archived inventory so reloading an archived spool does not create a duplicate.
+    const spools = await client.getSpools(true);
+    const existing = spools.find(s => normalizeTag(s.extra?.tag) === serial);
+    if (existing) return existing.archived ? null : { spool: existing, created: false };
+    // A manually assigned spool may simply have never had its serial learned.
+    if (spools.some(s => !s.archived && !normalizeTag(s.extra?.tag) &&
+        trayIds.includes(parseExtraValue(s.extra?.active_tray)))) return null;
+
+    const name = attrs.name.trim().slice(0, 64);
+    const material = typeof attrs.type === 'string' ? attrs.type.trim().slice(0, 64) : '';
+    const color = normalizeHexColor(typeof attrs.color === 'string' ? attrs.color : undefined) ||
+      normalizeHexColor(typeof reportedColor === 'string' ? reportedColor : undefined);
+    const grams = amsRemainingWeightGrams(live);
+    const filaments = await client.getFilaments();
+    const filament = filaments.find(f => f.name === name && (f.material || '') === material &&
+      !f.multi_color_hexes && normalizeHexColor(f.color_hex) === color &&
+      (!f.vendor || /bambu/i.test(f.vendor.name))) ?? await client.createFilament({
+      name, material: material || undefined, color_hex: color || undefined,
+      density: resolveMaterialDensity(material), diameter: 1.75, weight: Math.max(1000, grams ?? 0),
+    });
+    const initialWeight = Math.max(filament.weight || 1000, grams ?? 0);
+    // Older AMS integrations report only a percentage; convert using the nominal spool weight.
+    const remain = attrs.remain;
+    const estimate = grams ?? (attrs.remain_enabled === true && typeof remain === 'number' &&
+      Number.isFinite(remain) && remain >= 0 && remain <= 100 ? Math.round(initialWeight * remain) / 100 : undefined);
+    // Store the tag as part of the POST, so retries after a lost response still find the spool.
+    const spool = await client.createSpool({
+      filament_id: filament.id, initial_weight: initialWeight, remaining_weight: estimate,
+      extra: { tag: JSON.stringify(trayUuid) },
+    });
+    return { spool, created: true };
+  });
+  creationChain.tail = next.catch(() => {});
+  return next;
 }
 
 export async function POST(request: NextRequest) {
@@ -330,7 +386,21 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ status: 'ignored', reason: 'phantom_serial' });
         }
 
-        const matchedSpool = await client.findSpoolByTag(tray_uuid);
+        let matchedSpool = await client.findSpoolByTag(tray_uuid);
+        let created = false;
+        if (!matchedSpool && (await loadTrayRegistry()).get(tray_entity_id)?.platform === 'bambu_lab') {
+          const setting = await prisma.settings.findUnique({ where: { key: 'auto_create_rfid_spools' } });
+          if (setting?.value === 'true') {
+            const result = await findOrCreateRfidSpool(client, tray_uuid, [trayUniqueId, tray_entity_id], body.color, async () => {
+              const ha = await getHaClient();
+              return ha ? ha.getState(tray_entity_id) : null;
+            });
+            if (result) {
+              matchedSpool = result.spool;
+              created = result.created;
+            }
+          }
+        }
 
         if (matchedSpool) {
           const jsonTrayUniqueId = JSON.stringify(trayUniqueId);
@@ -411,8 +481,10 @@ export async function POST(request: NextRequest) {
 
           await createActivityLog({
             type: 'spool_change',
-            message: `Auto-assigned spool #${matchedSpool.id} to ${tray_entity_id} (matched by spool serial)`,
-            details: { spoolId: matchedSpool.id, trayId: tray_entity_id, matchedBy: 'spool_serial', trayUuid: tray_uuid },
+            message: created
+              ? `Automatically created and assigned RFID spool #${matchedSpool.id} to ${tray_entity_id}`
+              : `Auto-assigned spool #${matchedSpool.id} to ${tray_entity_id} (matched by spool serial)`,
+            details: { spoolId: matchedSpool.id, trayId: tray_entity_id, matchedBy: 'spool_serial', trayUuid: tray_uuid, ...(created ? { created: true } : {}) },
           });
 
           return NextResponse.json({
@@ -420,6 +492,7 @@ export async function POST(request: NextRequest) {
             spool: matchedSpool,
             matchedBy: 'spool_serial',
             ...(markedDried ? { markedDried: true } : {}),
+            ...(created ? { created: true } : {}),
           });
         }
       }

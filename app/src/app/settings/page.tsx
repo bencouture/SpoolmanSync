@@ -51,6 +51,7 @@ interface Settings {
   neverAutoClearTray?: boolean;
   ignoreColorMismatch?: boolean;
   suggestSpoolsForSerial?: boolean;
+  autoCreateRfidSpools?: boolean;
   neverAutoLearnSerial?: boolean;
   bambuFilamentWriteback?: boolean;
   crealityFilamentWriteback?: boolean;
@@ -145,6 +146,7 @@ function SettingsContent() {
   const [neverAutoClearTray, setNeverAutoClearTray] = useState(false);
   const [ignoreColorMismatch, setIgnoreColorMismatch] = useState(false);
   const [suggestSpoolsForSerial, setSuggestSpoolsForSerial] = useState(false);
+  const [autoCreateRfidSpools, setAutoCreateRfidSpools] = useState(false);
   const [neverAutoLearnSerial, setNeverAutoLearnSerial] = useState(false);
   const [bambuFilamentWriteback, setBambuFilamentWriteback] = useState(false);
   const [crealityFilamentWriteback, setCrealityFilamentWriteback] = useState(false);
@@ -362,6 +364,9 @@ function SettingsContent() {
       }
       if (data.ignoreColorMismatch !== undefined) {
         setIgnoreColorMismatch(data.ignoreColorMismatch);
+      }
+      if (data.autoCreateRfidSpools !== undefined) {
+        setAutoCreateRfidSpools(data.autoCreateRfidSpools);
       }
       if (data.suggestSpoolsForSerial !== undefined) {
         setSuggestSpoolsForSerial(data.suggestSpoolsForSerial);
@@ -1953,6 +1958,35 @@ function SettingsContent() {
                       hint={'The "possible wrong spool" warning compares material only. Useful when your RFID tags report a color the physical spool doesn\'t have, which is common with third-party Creality tags.'}
                     >
                       Ignore color in spool mismatch warnings
+                    </LabelWithHint>
+                  </div>
+
+                  <div className="flex items-center space-x-3">
+                    <Checkbox
+                      id="auto-create-rfid-spools"
+                      checked={autoCreateRfidSpools}
+                      onCheckedChange={async (checked) => {
+                        const enabled = checked === true;
+                        setAutoCreateRfidSpools(enabled);
+                        try {
+                          const res = await fetch('/api/settings', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ type: 'auto_create_rfid_spools', enabled }),
+                          });
+                          if (!res.ok) throw new Error();
+                          toast.success(enabled ? 'Automatic RFID spool creation enabled' : 'Automatic RFID spool creation disabled');
+                        } catch {
+                          setAutoCreateRfidSpools(!enabled);
+                          toast.error('Failed to save setting');
+                        }
+                      }}
+                    />
+                    <LabelWithHint
+                      htmlFor="auto-create-rfid-spools"
+                      hint="Create and assign a new Spoolman spool when a tray reports a previously unseen unique RFID serial. Use the AMS filament color and remaining weight estimate at creation, when available. Uses the matching filament’s nominal weight or assumes 1 kg when needed. Keeps manually assigned spools without a learned serial. Requires tray automations. Currently supported by Bambu Lab AMS; Creality CFS reports shared material codes."
+                    >
+                      Automatically add new RFID spools to Spoolman
                     </LabelWithHint>
                   </div>
 
