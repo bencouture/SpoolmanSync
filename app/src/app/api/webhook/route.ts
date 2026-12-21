@@ -20,7 +20,7 @@ import { processGlobal } from '@/lib/process-global';
 import { trayCarriesSpoolSerial } from '@/lib/creality';
 import { applyLocationSync } from '@/lib/spool-location';
 import { parseJsonObject } from '@/lib/url-safety';
-import { assignRfidSpool, findOrCreateRfidSpool } from '@/lib/rfid-spools';
+import { assignRfidSpool, findOrCreateRfidSpool, isRfidAutoCreateEnabled } from '@/lib/rfid-spools';
 
 /**
  * Webhook endpoint for Home Assistant automations
@@ -333,8 +333,7 @@ export async function POST(request: NextRequest) {
         let matchedSpool = await client.findSpoolByTag(tray_uuid);
         let created = false;
         if (!matchedSpool && (await loadTrayRegistry()).get(tray_entity_id)?.platform === 'bambu_lab') {
-          const setting = await prisma.settings.findUnique({ where: { key: 'auto_create_rfid_spools' } });
-          if (setting?.value === 'true') {
+          if (await isRfidAutoCreateEnabled()) {
             const result = await findOrCreateRfidSpool(client, tray_uuid, [trayUniqueId, tray_entity_id], body.color, async () => {
               const ha = await getHaClient();
               return ha ? ha.getState(tray_entity_id) : null;

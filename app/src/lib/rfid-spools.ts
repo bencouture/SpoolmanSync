@@ -1,11 +1,31 @@
 import { SpoolmanClient, normalizeTag, parseExtraValue, type Spool } from '@/lib/api/spoolman';
-import { amsRemainingWeightGrams, type HAState } from '@/lib/api/homeassistant';
+import { HomeAssistantClient, amsRemainingWeightGrams, type HAPrinter, type HAState } from '@/lib/api/homeassistant';
 import { classifyTrayState, isValidTrayUuid, resolveMaterialDensity } from '@/lib/webhook-helpers';
 import { normalizeHexColor } from '@/lib/tray-mismatch';
 import { processGlobal } from '@/lib/process-global';
 import { findVirtualDryerForKey, getVirtualPrinters } from '@/lib/virtual-printers';
 import { createActivityLog } from '@/lib/activity-log';
 import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from '@/lib/events';
+import prisma from '@/lib/db';
+import { applyLocationSync } from '@/lib/spool-location';
+import { filterHiddenPrinters } from '@/lib/hidden-printers';
+
+export const AUTO_CREATE_RFID_SPOOLS_KEY = 'auto_create_rfid_spools';
+
+export async function isRfidAutoCreateEnabled(): Promise<boolean> {
+  const setting = await prisma.settings.findUnique({ where: { key: AUTO_CREATE_RFID_SPOOLS_KEY } });
+  return setting?.value === 'true';
+}
+
+function isUsableSerial(serial: string): boolean {
+  return serial !== 'unavailable' && isValidTrayUuid(serial);
+}
+
+function inspectTrayInventory(spools: Spool[], serial: string, trayIds: string[]) {
+  const existing = spools.find(s => normalizeTag(s.extra?.tag) === serial);
+  const assigned = spools.filter(s => !s.archived && trayIds.includes(parseExtraValue(s.extra?.active_tray)));
+  return { existing, assigned, manuallyAssigned: assigned.some(s => !normalizeTag(s.extra?.tag)) };
+}
 
 // ponytail: serialize the inventory check and creation in this process so duplicate
 // webhooks cannot create two spools for the same RFID serial.
@@ -17,7 +37,7 @@ export function findOrCreateRfidSpool(
 ) {
   const next = creationChain.tail.then(async () => {
     const serial = normalizeTag(trayUuid);
-    if (!isValidTrayUuid(serial) || serial === 'unavailable') return null;
+    if (!isUsableSerial(serial) || !await isRfidAutoCreateEnabled()) return null;
 
     const live = await getLive();
     if (!live || live.state === 'unavailable' || live.state === 'unknown') return null;
@@ -28,11 +48,10 @@ export function findOrCreateRfidSpool(
 
     // Include archived inventory so reloading an archived spool does not create a duplicate.
     const spools = await client.getSpools(true);
-    const existing = spools.find(s => normalizeTag(s.extra?.tag) === serial);
+    const { existing, manuallyAssigned } = inspectTrayInventory(spools, serial, trayIds);
     if (existing) return existing.archived ? null : { spool: existing, created: false, spools };
     // A manually assigned spool may simply have never had its serial learned.
-    if (spools.some(s => !s.archived && !normalizeTag(s.extra?.tag) &&
-        trayIds.includes(parseExtraValue(s.extra?.active_tray)))) return null;
+    if (manuallyAssigned) return null;
 
     const name = attrs.name.trim().slice(0, 64);
     const material = typeof attrs.type === 'string' ? attrs.type.trim().slice(0, 64) : '';
@@ -157,4 +176,116 @@ export async function assignRfidSpool(
     ...(markedDried ? { markedDried: true } : {}),
     ...(created ? { created: true } : {}),
   };
+}
+
+interface RfidScanContext {
+  ha: HomeAssistantClient;
+  printers: HAPrinter[];
+  client?: SpoolmanClient;
+  spools?: Spool[];
+}
+
+interface RfidScanResult {
+  created: number;
+  failed: number;
+  changed: boolean;
+  error?: string;
+}
+
+function loadedRfidTrays(printers: HAPrinter[]) {
+  return printers.filter(p => p.brand === 'bambu_lab')
+    .flatMap(p => p.ams_units.flatMap(ams => ams.trays))
+    .flatMap(tray => {
+      const serial = tray.tray_uuid;
+      if (typeof serial !== 'string' || !isUsableSerial(normalizeTag(serial))) return [];
+      return [{ tray, serial, key: tray.unique_id || tray.entity_id }];
+    });
+}
+
+// Coalesce overlapping scans of the same loaded serials across the tracker
+// and route handlers. A newer discovery with different serials gets its turn.
+const scans = processGlobal('rfid-scan', () => ({
+  current: null as Promise<RfidScanResult> | null,
+  signature: null as string | null,
+}));
+
+/** Reconcile loaded RFID spools using the discovery and inventory a caller already has. */
+export async function scanLoadedRfidSpools(context?: RfidScanContext): Promise<RfidScanResult> {
+  const scan = { created: 0, failed: 0, changed: false };
+  if (!await isRfidAutoCreateEnabled()) return scan;
+  const discovered = context ? loadedRfidTrays(context.printers) : undefined;
+  const signature = discovered ? JSON.stringify(discovered.map(t => [t.tray.entity_id, t.key, normalizeTag(t.serial)]).sort()) : null;
+  if (scans.current) {
+    if (scans.signature === signature) return scans.current;
+    const previous = await scans.current;
+    const next = await scanLoadedRfidSpools(context ? { ...context, spools: undefined } : undefined);
+    return { ...next, changed: previous.changed || next.changed };
+  }
+
+  const run = async (): Promise<RfidScanResult> => {
+    try {
+      const ha = context?.ha ?? await HomeAssistantClient.fromConnection();
+      const connection = context?.client ? null : await prisma.spoolmanConnection.findFirst();
+      const client = context?.client ?? (connection ? new SpoolmanClient(connection.url) : null);
+      if (!ha || !client) return { ...scan, error: 'Home Assistant and Spoolman must be connected to scan the AMS.' };
+
+      let trays = discovered;
+      if (!trays) {
+        const { getHiddenPrinters } = await import('@/app/api/printers/setup/route');
+        trays = loadedRfidTrays(filterHiddenPrinters(await ha.discoverPrinters(), await getHiddenPrinters()));
+      }
+      if (trays.length === 0) return scan;
+
+      const needsReconcile = ({ tray, serial, key }: typeof trays[number], inventory: Spool[]) => {
+        const { existing, assigned, manuallyAssigned } = inspectTrayInventory(inventory, normalizeTag(serial), [key, tray.entity_id]);
+        return existing
+          ? !existing.archived && (existing.extra?.active_tray !== JSON.stringify(key) || assigned.some(s => s.id !== existing.id))
+          : !manuallyAssigned;
+      };
+      // Dashboard refreshes already have active inventory. A settled tray needs
+      // no more network requests. Consult archived inventory only if necessary.
+      const known = context?.spools;
+      if (known && !trays.some(t => needsReconcile(t, known))) return scan;
+      const inventory = await client.getSpools(true);
+      const candidates = trays.filter(t => needsReconcile(t, inventory));
+      if (candidates.length === 0) return scan;
+
+      const trayKeys = new Map(trays.map(t => [t.tray.entity_id, t.key]));
+      client.setEntityIdResolver(async entityId => trayKeys.get(entityId) || entityId);
+      await applyLocationSync(client);
+      for (const { tray, serial, key } of candidates) {
+        try {
+          // Reconfirm live state and inventory inside the creation lock; a webhook
+          // could have assigned this spool while the discovery was in flight.
+          const result = await findOrCreateRfidSpool(client, serial, [key, tray.entity_id], tray.color,
+            () => ha.getState(tray.entity_id));
+          if (!result) continue;
+          if (result.created) {
+            scan.created++;
+            scan.changed = true;
+          }
+          const assignment = await assignRfidSpool(client, result.spool, result.spools, tray.entity_id, key, serial, result.created);
+          if (assignment.status === 'success') scan.changed = true;
+        } catch (error) {
+          scan.failed++;
+          scan.changed = true; // A failed response may still have changed the inventory.
+          console.warn(`Could not process loaded RFID spool on ${tray.entity_id}:`, error);
+        }
+      }
+    } catch (error) {
+      console.warn('Could not scan loaded RFID spools:', error);
+      return { ...scan, error: 'Could not scan the AMS. Check the Home Assistant and Spoolman connections.' };
+    }
+    return scan;
+  };
+
+  const current = run();
+  scans.current = current;
+  scans.signature = signature;
+  try {
+    return await current;
+  } finally {
+    scans.current = null;
+    scans.signature = null;
+  }
 }

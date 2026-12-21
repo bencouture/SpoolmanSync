@@ -37,6 +37,21 @@ vi.mock('@/lib/api/homeassistant', async importOriginal => ({
   isEmbeddedMode,
 }));
 
+// Exercise the production tracker lifecycle without opening a real HA socket.
+vi.mock('@/lib/usage/entities', async importOriginal => {
+  const original = await importOriginal<typeof import('./usage/entities')>();
+  const { FakeHA } = await import('./usage/test-fixtures');
+  return {
+    ...original,
+    EntitySubscription: vi.fn(function (options: import('./usage/entities').SubscriptionOptions) {
+      return new FakeHA().source(options.onChange, options.onStatus);
+    }),
+  };
+});
+
+const { startUsageTracker, usageTracker, reconnectUsageTracker } = await import('@/lib/usage/tracker');
+const { processGlobal } = await import('@/lib/process-global');
+const { GET: printersGet } = await import('@/app/api/printers/route');
 const { POST: webhookPost } = await import('@/app/api/webhook/route');
 const { POST: spoolsPost, DELETE: spoolsDelete } = await import('@/app/api/spools/route');
 const { POST: driedPost } = await import('@/app/api/spools/dried/route');
@@ -222,6 +237,7 @@ function makeJsonReq(url: string, method: string, body: Record<string, unknown>)
 
 function makeHaClient(overrides: Record<string, unknown> = {}) {
   return {
+    getEntityAndDeviceRegistry: vi.fn(async () => ({ entities: [], devices: [] })),
     getTrayEntityRegistry: vi.fn(async () => new Map([
       [TRAY_ENTITY, { uniqueId: TRAY_UNIQUE, platform: 'bambu_lab' }],
     ])),
@@ -548,7 +564,7 @@ describe('automatic RFID spool creation', () => {
           color: t.color, remain_enabled: true, remaining_weight_g: t.remaining_weight_g, ...overrides[entityId] },
       };
     });
-    return makeHaClient({ getState, discoverPrinters: vi.fn(async () => printers) });
+    return { ...makeHaClient(), getState, discoverPrinters: vi.fn(async () => printers) };
   }
 
   it('scans already loaded RFID spools across printers when enabled, then preserves their tracked weights', async () => {
@@ -632,6 +648,96 @@ describe('automatic RFID spool creation', () => {
     expect(results.every(r => r.status === 200)).toBe(true);
     expect(creations).toHaveLength(1);
     expect(spools[0].extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+  });
+
+  it('reconciles RFID spools on dashboard refresh, but skips network checks for settled trays', async () => {
+    const tray = loadedTray('refresh', SERIAL);
+    const ha = loadedPrinters([loadedPrinter('printer', [tray])]);
+    fromConnection.mockResolvedValue(ha);
+    const { spools, creations, patches } = installSpoolman([]);
+    const refresh = () => printersGet(new NextRequest('http://localhost/api/printers'));
+    expect((await refresh()).status).toBe(200);
+    expect(creations).toHaveLength(0);
+    await prisma.settings.create({ data: { key: 'auto_create_rfid_spools', value: 'true' } });
+    const response = await refresh();
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.printers[0].ams_units[0].trays[0].assigned_spool).toMatchObject({ id: spools[0].id, remaining_weight: 325 });
+    const patchCount = patches.length;
+    const liveChecks = ha.getState.mock.calls.length;
+    const archivedReads = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/spool?allow_archived=true')).length;
+    spools[0].remaining_weight = 300;
+    expect((await refresh()).status).toBe(200);
+    expect(creations).toHaveLength(1);
+    expect(patches).toHaveLength(patchCount);
+    expect(ha.getState).toHaveBeenCalledTimes(liveChecks);
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/spool?allow_archived=true'))).toHaveLength(archivedReads);
+    expect(spools[0].remaining_weight).toBe(300);
+  });
+
+  it('recovers a partial RFID creation on the next dashboard refresh without hiding printer data', async () => {
+    await prisma.settings.create({ data: { key: 'auto_create_rfid_spools', value: 'true' } });
+    const tray = loadedTray('refresh', SERIAL);
+    fromConnection.mockResolvedValue(loadedPrinters([loadedPrinter('printer', [tray])]));
+    const { spools, creations } = installSpoolman([], { failOnce: 'spool_response' });
+    const refresh = () => printersGet(new NextRequest('http://localhost/api/printers'));
+    expect((await refresh()).status).toBe(200);
+    expect(spools[0].extra.active_tray).toBeUndefined();
+    const response = await refresh();
+    expect(response.status).toBe(200);
+    expect((await response.json()).printers[0].ams_units[0].trays[0].assigned_spool).toMatchObject({ id: spools[0].id });
+    expect(creations).toHaveLength(1);
+  });
+
+  it('reconciles loaded RFID spools on tracker startup, reconnect and subsequent rediscovery', async () => {
+    await prisma.settings.create({ data: { key: 'auto_create_rfid_spools', value: 'true' } });
+    const first = loadedTray('first', 'AAAA');
+    const second = loadedTray('second', 'BBBB');
+    const third = loadedTray('third', 'CCCC');
+    const { spools, creations } = installSpoolman([]);
+    fromConnection.mockResolvedValue(loadedPrinters([loadedPrinter('printer', [first])]));
+    try {
+      await startUsageTracker();
+      await vi.waitFor(() => expect(spools[0]?.extra.active_tray).toBe(JSON.stringify(first.unique_id)));
+      fromConnection.mockResolvedValue(loadedPrinters([loadedPrinter('printer', [first, second])]));
+      reconnectUsageTracker();
+      await vi.waitFor(() => expect(spools[1]?.extra.active_tray).toBe(JSON.stringify(second.unique_id)));
+      fromConnection.mockResolvedValue(loadedPrinters([loadedPrinter('printer', [first, second, third])]));
+      await usageTracker()?.rediscover();
+      await vi.waitFor(() => expect(spools[2]?.extra.active_tray).toBe(JSON.stringify(third.unique_id)));
+      expect(creations).toHaveLength(3);
+    } finally {
+      usageTracker()?.stop();
+      processGlobal('usage-tracker', () => ({ instance: null })).instance = null;
+    }
+  });
+
+  it('processes a newer dashboard discovery even when an older scan is still running', async () => {
+    await prisma.settings.create({ data: { key: 'auto_create_rfid_spools', value: 'true' } });
+    const first = loadedTray('first', 'AAAA');
+    const second = loadedTray('second', 'BBBB');
+    const { spools, creations } = installSpoolman([]);
+    const oldHa = loadedPrinters([loadedPrinter('printer', [first])]);
+    const newHa = loadedPrinters([loadedPrinter('printer', [first, second])]);
+    const getState = oldHa.getState.getMockImplementation()!;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    oldHa.getState.mockImplementationOnce(async (entityId: string) => {
+      await gate;
+      return getState(entityId);
+    });
+    fromConnection.mockResolvedValue(oldHa);
+    const refresh = () => printersGet(new NextRequest('http://localhost/api/printers'));
+    const oldRefresh = refresh();
+    await vi.waitFor(() => expect(oldHa.getState).toHaveBeenCalled());
+    fromConnection.mockResolvedValue(newHa);
+    const newRefresh = refresh();
+    await vi.waitFor(() => expect(newHa.discoverPrinters).toHaveBeenCalled());
+    release();
+    expect((await oldRefresh).status).toBe(200);
+    expect((await newRefresh).status).toBe(200);
+    expect(creations).toHaveLength(2);
+    expect(spools[1].extra.active_tray).toBe(JSON.stringify(second.unique_id));
   });
 
   it('defaults off and persists the opt-in in both settings modes', async () => {

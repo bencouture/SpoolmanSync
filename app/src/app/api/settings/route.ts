@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
-import { SpoolmanClient, normalizeTag } from '@/lib/api/spoolman';
+import { SpoolmanClient } from '@/lib/api/spoolman';
 import {
   isEmbeddedMode,
   isAddonMode,
@@ -26,15 +26,11 @@ import {
   LOCATION_GRANULARITY_KEY,
   parseLocationGranularity,
   rememberGranularity,
-  applyLocationSync,
 } from '@/lib/spool-location';
 import { SUGGEST_SPOOLS_KEY } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY } from '@/lib/bambu-writeback';
 import { CREALITY_WRITEBACK_KEY } from '@/lib/creality-writeback';
-import { assignRfidSpool, findOrCreateRfidSpool } from '@/lib/rfid-spools';
-import { isValidTrayUuid } from '@/lib/webhook-helpers';
-import { filterHiddenPrinters } from '@/lib/hidden-printers';
-import { getHiddenPrinters } from '@/app/api/printers/setup/route';
+import { AUTO_CREATE_RFID_SPOOLS_KEY, scanLoadedRfidSpools } from '@/lib/rfid-spools';
 
 export async function GET() {
   try {
@@ -60,6 +56,7 @@ export async function GET() {
             await prisma.spoolmanConnection.deleteMany();
             await prisma.spoolmanConnection.create({ data: { url: envSpoolmanUrl } });
             activeSpoolmanConnection = { id: '', url: envSpoolmanUrl, createdAt: new Date(), updatedAt: new Date() };
+            void scanLoadedRfidSpools().catch(err => console.warn('Could not scan loaded RFID spools:', err));
             console.log(`Spoolman auto-configured from addon config: ${envSpoolmanUrl}`);
             await createActivityLog({ type: 'connection', message: 'Spoolman connected via addon configuration' });
           } else {
@@ -74,7 +71,7 @@ export async function GET() {
       const qrBaseUrlSetting = await prisma.settings.findUnique({ where: { key: 'qr_base_url' } });
       const showLocationSetting = await prisma.settings.findUnique({ where: { key: 'show_spool_location' } });
       const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
-      const autoCreateSpoolsSetting = await prisma.settings.findUnique({ where: { key: 'auto_create_rfid_spools' } });
+      const autoCreateSpoolsSetting = await prisma.settings.findUnique({ where: { key: AUTO_CREATE_RFID_SPOOLS_KEY } });
       const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
       const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
       const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
@@ -299,7 +296,7 @@ export async function GET() {
     const qrBaseUrlSetting = await prisma.settings.findUnique({ where: { key: 'qr_base_url' } });
     const showLocationSetting = await prisma.settings.findUnique({ where: { key: 'show_spool_location' } });
     const neverAutoClearSetting = await prisma.settings.findUnique({ where: { key: 'never_auto_clear_tray' } });
-    const autoCreateSpoolsSetting = await prisma.settings.findUnique({ where: { key: 'auto_create_rfid_spools' } });
+    const autoCreateSpoolsSetting = await prisma.settings.findUnique({ where: { key: AUTO_CREATE_RFID_SPOOLS_KEY } });
     const ignoreColorSetting = await prisma.settings.findUnique({ where: { key: 'ignore_color_mismatch' } });
     const suggestSpoolsSetting = await prisma.settings.findUnique({ where: { key: SUGGEST_SPOOLS_KEY } });
     const neverAutoLearnSetting = await prisma.settings.findUnique({ where: { key: NEVER_AUTO_LEARN_SERIAL_KEY } });
@@ -340,45 +337,6 @@ export async function GET() {
     console.error('Error fetching settings:', error);
     return NextResponse.json({ error: 'Failed to fetch settings' }, { status: 500 });
   }
-}
-
-/** Process trays already holding RFID spools when automatic creation is enabled. */
-async function scanLoadedRfidSpools(): Promise<{ created: number; failed: number; error?: string }> {
-  const scan = { created: 0, failed: 0 };
-  try {
-    const [ha, connection] = await Promise.all([
-      HomeAssistantClient.fromConnection(), prisma.spoolmanConnection.findFirst(),
-    ]);
-    if (!ha || !connection) return { ...scan, error: 'Home Assistant and Spoolman must be connected to scan the AMS.' };
-
-    const printers = filterHiddenPrinters(await ha.discoverPrinters(), await getHiddenPrinters());
-    const trays = printers.filter(p => p.brand === 'bambu_lab')
-      .flatMap(p => p.ams_units.flatMap(ams => ams.trays));
-    const trayKeys = new Map(trays.map(t => [t.entity_id, t.unique_id || t.entity_id]));
-    const client = new SpoolmanClient(connection.url);
-    client.setEntityIdResolver(async entityId => trayKeys.get(entityId) || entityId);
-    await applyLocationSync(client);
-
-    for (const tray of trays) {
-      const serial = tray.tray_uuid;
-      if (typeof serial !== 'string' || !isValidTrayUuid(normalizeTag(serial))) continue;
-      const trayKey = tray.unique_id || tray.entity_id;
-      try {
-        const result = await findOrCreateRfidSpool(client, serial, [trayKey, tray.entity_id], tray.color,
-          () => ha.getState(tray.entity_id));
-        if (!result) continue;
-        if (result.created) scan.created++;
-        await assignRfidSpool(client, result.spool, result.spools, tray.entity_id, trayKey, serial, result.created);
-      } catch (error) {
-        scan.failed++;
-        console.warn(`Could not process loaded RFID spool on ${tray.entity_id}:`, error);
-      }
-    }
-  } catch (error) {
-    console.warn('Could not scan loaded RFID spools:', error);
-    return { ...scan, error: 'Could not scan the AMS. Check the Home Assistant and Spoolman connections.' };
-  }
-  return scan;
 }
 
 export async function POST(request: NextRequest) {
@@ -539,11 +497,11 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true, granularity });
     }
 
-    if (type === 'auto_create_rfid_spools') {
+    if (type === AUTO_CREATE_RFID_SPOOLS_KEY) {
       const enabled = body.enabled === true;
       await prisma.settings.upsert({
-        where: { key: 'auto_create_rfid_spools' },
-        create: { key: 'auto_create_rfid_spools', value: String(enabled) },
+        where: { key: AUTO_CREATE_RFID_SPOOLS_KEY },
+        create: { key: AUTO_CREATE_RFID_SPOOLS_KEY, value: String(enabled) },
         update: { value: String(enabled) },
       });
       const initialScan = enabled ? await scanLoadedRfidSpools() : undefined;
@@ -708,6 +666,9 @@ export async function POST(request: NextRequest) {
       await prisma.spoolmanConnection.create({
         data: { url: spoolmanUrl },
       });
+
+      // The new connection can now reconcile loaded RFID spools.
+      void scanLoadedRfidSpools().catch(err => console.warn('Could not scan loaded RFID spools:', err));
 
       // Log activity
       await createActivityLog({

@@ -1996,7 +1996,7 @@ function SettingsContent() {
                     />
                     <LabelWithHint
                       htmlFor="auto-create-rfid-spools"
-                      hint="Create and assign new Spoolman spools for unique RFID serials already loaded when enabled, or reported later by tray automations. Use the AMS filament color and remaining weight estimate at creation, when available. Uses the matching filament’s nominal weight or assumes 1 kg when needed. Keeps manually assigned spools without a learned serial. Currently supported by Bambu Lab AMS; Creality CFS reports shared material codes."
+                      hint="Create and assign new Spoolman spools for unique RFID serials already loaded when enabled, at startup, on reconnect, or when the dashboard refreshes, and on later tray changes. Use the AMS filament color and remaining weight estimate at creation, when available. Uses the matching filament’s nominal weight or assumes 1 kg when needed. Keeps manually assigned spools without a learned serial. Currently supported by Bambu Lab AMS; Creality CFS reports shared material codes."
                     >
                       Automatically add new RFID spools to Spoolman
                     </LabelWithHint>
