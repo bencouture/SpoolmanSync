@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: docker-images
+  cancel-in-progress: true
+
 # Each image is built by Docker's reusable workflow, which builds every platform
 # natively on its own runner (arm64 on an Arm runner rather than under QEMU),
 # joins them into one multi-arch image, and signs the build's provenance.
