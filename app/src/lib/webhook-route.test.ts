@@ -2,7 +2,7 @@ import './usage/test-fixtures';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import prisma from '@/lib/db';
-import type { HAPrinter } from './api/homeassistant';
+import type { HAPrinter, HATray } from './api/homeassistant';
 import type { Spool } from './api/spoolman';
 import { spoolEvents, SPOOL_UPDATED, type SpoolUpdateEvent } from './events';
 import {
@@ -522,6 +522,117 @@ describe('automatic RFID spool creation', () => {
         color: '#112233ff', remain_enabled: true, remaining_weight_g: 325, ...attributes },
     })) });
   }
+
+  function loadedTray(id: string, serial: string, overrides: Partial<HATray> = {}): HATray {
+    return {
+      entity_id: `sensor.${id}`, unique_id: `${id}_unique`, tray_number: 1,
+      name: 'Bambu PLA Basic', material: 'PLA', tray_uuid: serial, color: '#112233ff',
+      remaining_weight_g: 325, ...overrides,
+    };
+  }
+
+  function loadedPrinter(entry: string, trays: HATray[], brand: HAPrinter['brand'] = 'bambu_lab'): HAPrinter {
+    return {
+      brand, entry_id: entry, entity_id: `sensor.${entry}`, name: entry, state: 'idle', prefix: entry,
+      ams_units: [{ entity_id: `sensor.${entry}_ams`, name: 'AMS', ams_number: 1, trays }], external_spools: [],
+    };
+  }
+
+  function loadedPrinters(printers: HAPrinter[], overrides: Record<string, Record<string, unknown>> = {}) {
+    const trays = printers.flatMap(p => p.ams_units.flatMap(ams => ams.trays));
+    const getState = vi.fn(async (entityId: string) => {
+      const t = trays.find(t => t.entity_id === entityId)!;
+      return {
+        entity_id: entityId, state: t.name,
+        attributes: { name: t.name, tray_uuid: t.tray_uuid, type: t.material,
+          color: t.color, remain_enabled: true, remaining_weight_g: t.remaining_weight_g, ...overrides[entityId] },
+      };
+    });
+    return makeHaClient({ getState, discoverPrinters: vi.fn(async () => printers) });
+  }
+
+  it('scans already loaded RFID spools across printers when enabled, then preserves their tracked weights', async () => {
+    const first = loadedTray('first', SERIAL, { entity_id: TRAY_ENTITY, unique_id: TRAY_UNIQUE });
+    const second = loadedTray('second', 'BEEF', { color: '#aabbccff', remaining_weight_g: 100 });
+    const known = loadedTray('known', 'CAFE');
+    const old = makeSpool(1, { tag: JSON.stringify('CAFE'), active_tray: JSON.stringify(known.unique_id) });
+    const { spools, creations, patches } = installSpoolman([old]);
+    fromConnection.mockResolvedValue(loadedPrinters([loadedPrinter('printer1', [first, known]), loadedPrinter('printer2', [second])]));
+    expect(await (await enable()).json()).toMatchObject({ success: true, initialScan: { created: 2, failed: 0 } });
+    expect(spools[0]).toEqual(old);
+    expect(spools[1]).toMatchObject({ remaining_weight: 325, extra: { active_tray: JSON.stringify(TRAY_UNIQUE), tag: JSON.stringify(SERIAL) } });
+    expect(spools[2]).toMatchObject({ remaining_weight: 100, filament: { color_hex: 'aabbcc' },
+      extra: { active_tray: JSON.stringify(second.unique_id), tag: JSON.stringify('BEEF') } });
+    const patchCount = patches.length;
+    spools[1].remaining_weight = 300;
+    expect(await (await enable()).json()).toMatchObject({ initialScan: { created: 0, failed: 0 } });
+    expect((await report()).status).toBe(200);
+    expect(creations).toHaveLength(2);
+    expect(patches).toHaveLength(patchCount);
+    expect(spools[1].remaining_weight).toBe(300);
+  });
+
+  it('skips hidden printers, Creality, untagged, empty, stale, archived and manually assigned spools during the initial scan', async () => {
+    const zero = loadedTray('zero', '00000000');
+    const empty = loadedTray('empty', 'AAAA');
+    const stale = loadedTray('stale', 'BBBB');
+    const archived = loadedTray('archived', 'CCCC');
+    const manual = loadedTray('manual', 'DDDD');
+    const hidden = loadedTray('hidden', 'EEEE');
+    const creality = loadedTray('creality', 'FFFF');
+    await prisma.settings.create({ data: { key: 'hidden_printers', value: JSON.stringify([{ entryId: 'hidden', title: 'hidden' }]) } });
+    const ha = loadedPrinters([loadedPrinter('visible', [zero, empty, stale, archived, manual]),
+      loadedPrinter('hidden', [hidden]), loadedPrinter('creality', [creality], 'creality')], {
+      [empty.entity_id]: { empty: true }, [stale.entity_id]: { tray_uuid: '9999' },
+    });
+    fromConnection.mockResolvedValue(ha);
+    const { creations, patches } = installSpoolman([
+      makeSpool(1, { tag: JSON.stringify('CCCC') }, { archived: true }),
+      makeSpool(2, { active_tray: JSON.stringify(manual.unique_id) }),
+    ]);
+    expect(await (await enable()).json()).toMatchObject({ initialScan: { created: 0, failed: 0 } });
+    expect(creations).toHaveLength(0);
+    expect(patches).toHaveLength(0);
+    expect(ha.getState).not.toHaveBeenCalledWith(zero.entity_id);
+    expect(ha.getState).not.toHaveBeenCalledWith(hidden.entity_id);
+    expect(ha.getState).not.toHaveBeenCalledWith(creality.entity_id);
+  });
+
+  it('continues scanning after a lost creation response and recovers on re-enable without duplicating inventory', async () => {
+    const first = loadedTray('first', 'AAAA');
+    const second = loadedTray('second', 'BBBB');
+    fromConnection.mockResolvedValue(loadedPrinters([loadedPrinter('printer', [first, second])]));
+    const { spools, creations } = installSpoolman([], { failOnce: 'spool_response' });
+    expect(await (await enable()).json()).toMatchObject({ success: true, initialScan: { created: 1, failed: 1 } });
+    expect(spools[0].extra.active_tray).toBeUndefined();
+    expect(spools[1].extra.active_tray).toBe(JSON.stringify(second.unique_id));
+    expect((await (await settingsGet()).json()).autoCreateRfidSpools).toBe(true);
+    expect(await (await enable()).json()).toMatchObject({ initialScan: { created: 0, failed: 0 } });
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(first.unique_id));
+    expect(creations).toHaveLength(2);
+  });
+
+  it('keeps the setting enabled if the initial scan cannot connect and does not scan on disable', async () => {
+    fromConnection.mockResolvedValue(null);
+    expect(await (await enable()).json()).toMatchObject({ success: true, initialScan: { error: expect.any(String) } });
+    expect((await (await settingsGet()).json()).autoCreateRfidSpools).toBe(true);
+    const ha = loadedPrinters([loadedPrinter('printer', [loadedTray('first', 'AAAA')])]);
+    fromConnection.mockResolvedValue(ha);
+    expect((await settingsPost(makeJsonReq('http://localhost/api/settings', 'POST', {
+      type: 'auto_create_rfid_spools', enabled: false,
+    }))).status).toBe(200);
+    expect(ha.discoverPrinters).not.toHaveBeenCalled();
+  });
+
+  it('does not create duplicate spools when an initial scan overlaps a tray-change webhook', async () => {
+    const tray = loadedTray('first', SERIAL, { entity_id: TRAY_ENTITY, unique_id: TRAY_UNIQUE });
+    fromConnection.mockResolvedValue(loadedPrinters([loadedPrinter('printer', [tray])]));
+    const { spools, creations } = installSpoolman([]);
+    const results = await Promise.all([enable(), report()]);
+    expect(results.every(r => r.status === 200)).toBe(true);
+    expect(creations).toHaveLength(1);
+    expect(spools[0].extra.active_tray).toBe(JSON.stringify(TRAY_UNIQUE));
+  });
 
   it('defaults off and persists the opt-in in both settings modes', async () => {
     const { creations } = installSpoolman([]);

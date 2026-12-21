@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/db';
-import { SpoolmanClient } from '@/lib/api/spoolman';
+import { SpoolmanClient, normalizeTag } from '@/lib/api/spoolman';
 import {
   isEmbeddedMode,
   isAddonMode,
@@ -26,10 +26,15 @@ import {
   LOCATION_GRANULARITY_KEY,
   parseLocationGranularity,
   rememberGranularity,
+  applyLocationSync,
 } from '@/lib/spool-location';
 import { SUGGEST_SPOOLS_KEY } from '@/lib/spool-suggestions';
 import { BAMBU_WRITEBACK_KEY } from '@/lib/bambu-writeback';
 import { CREALITY_WRITEBACK_KEY } from '@/lib/creality-writeback';
+import { assignRfidSpool, findOrCreateRfidSpool } from '@/lib/rfid-spools';
+import { isValidTrayUuid } from '@/lib/webhook-helpers';
+import { filterHiddenPrinters } from '@/lib/hidden-printers';
+import { getHiddenPrinters } from '@/app/api/printers/setup/route';
 
 export async function GET() {
   try {
@@ -337,6 +342,45 @@ export async function GET() {
   }
 }
 
+/** Process trays already holding RFID spools when automatic creation is enabled. */
+async function scanLoadedRfidSpools(): Promise<{ created: number; failed: number; error?: string }> {
+  const scan = { created: 0, failed: 0 };
+  try {
+    const [ha, connection] = await Promise.all([
+      HomeAssistantClient.fromConnection(), prisma.spoolmanConnection.findFirst(),
+    ]);
+    if (!ha || !connection) return { ...scan, error: 'Home Assistant and Spoolman must be connected to scan the AMS.' };
+
+    const printers = filterHiddenPrinters(await ha.discoverPrinters(), await getHiddenPrinters());
+    const trays = printers.filter(p => p.brand === 'bambu_lab')
+      .flatMap(p => p.ams_units.flatMap(ams => ams.trays));
+    const trayKeys = new Map(trays.map(t => [t.entity_id, t.unique_id || t.entity_id]));
+    const client = new SpoolmanClient(connection.url);
+    client.setEntityIdResolver(async entityId => trayKeys.get(entityId) || entityId);
+    await applyLocationSync(client);
+
+    for (const tray of trays) {
+      const serial = tray.tray_uuid;
+      if (typeof serial !== 'string' || !isValidTrayUuid(normalizeTag(serial))) continue;
+      const trayKey = tray.unique_id || tray.entity_id;
+      try {
+        const result = await findOrCreateRfidSpool(client, serial, [trayKey, tray.entity_id], tray.color,
+          () => ha.getState(tray.entity_id));
+        if (!result) continue;
+        if (result.created) scan.created++;
+        await assignRfidSpool(client, result.spool, result.spools, tray.entity_id, trayKey, serial, result.created);
+      } catch (error) {
+        scan.failed++;
+        console.warn(`Could not process loaded RFID spool on ${tray.entity_id}:`, error);
+      }
+    }
+  } catch (error) {
+    console.warn('Could not scan loaded RFID spools:', error);
+    return { ...scan, error: 'Could not scan the AMS. Check the Home Assistant and Spoolman connections.' };
+  }
+  return scan;
+}
+
 export async function POST(request: NextRequest) {
   try {
     const parsed = await parseJsonObject(request);
@@ -502,7 +546,8 @@ export async function POST(request: NextRequest) {
         create: { key: 'auto_create_rfid_spools', value: String(enabled) },
         update: { value: String(enabled) },
       });
-      return NextResponse.json({ success: true });
+      const initialScan = enabled ? await scanLoadedRfidSpools() : undefined;
+      return NextResponse.json({ success: true, initialScan });
     }
 
     if (type === 'never_auto_clear_tray') {
